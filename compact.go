@@ -1,0 +1,263 @@
+// Package compact preserves the original transaction bytes, including signatures.
+package compact
+
+import (
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/identity"
+	"galben.org/node/internal/p2p"
+	"galben.org/node/internal/poas/pos"
+	"galben.org/node/internal/transaction"
+)
+
+type Entry struct {
+	Index uint32
+	ID    p2p.Short
+}
+type Candidate struct {
+	Block   block.Block
+	Short   bool
+	Parts   [][]byte
+	Missing []Entry
+}
+
+var be = p2p.BE
+var invalid = p2p.ErrInvalid
+
+// Split references a locally validated frame without copying its body.
+func Split(raw []byte) ([][]byte, error) {
+	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
+		return nil, invalid
+	}
+	var h block.Header
+	if h.UnmarshalBinary(raw[64:64+block.HeaderSize]) != nil || h.Height == 0 || h.TransactionCount < 2 || h.TransactionCount > block.MaxTransactionsPerBlock {
+		return nil, invalid
+	}
+	parts := make([][]byte, h.TransactionCount)
+	b := raw[64+block.HeaderSize : len(raw)-identity.SignatureSize]
+	for i := range parts {
+		_, n, e := transaction.DecodePrefix(b)
+		if e != nil {
+			return nil, e
+		}
+		parts[i] = b[:n:n]
+		b = b[n:]
+	}
+	if len(b) != 0 {
+		return nil, invalid
+	}
+	return parts, nil
+}
+func mixedSize(parts [][]byte) (size, count int) {
+	size = p2p.CompactBlockPrefixSize + 4
+	for _, b := range parts {
+		if len(b) > 1 && !p2p.Individual(b[1]) {
+			size += 4 + len(b)
+			count++
+		} else {
+			size += 8
+		}
+	}
+	return
+}
+func Encode(raw []byte) ([]byte, error) {
+	parts, e := Split(raw)
+	if e != nil {
+		return nil, e
+	}
+	size, n := mixedSize(parts)
+	mode := byte(p2p.CompactModeMixed)
+	if size > p2p.MaxGossipPayloadSize {
+		mode = p2p.CompactModeShort
+		size = p2p.CompactBlockPrefixSize + 8*len(parts)
+	}
+	out := make([]byte, 1, size)
+	out[0] = mode
+	out = append(out, raw[:64+block.HeaderSize]...)
+	out = append(out, raw[len(raw)-identity.SignatureSize:]...)
+	if mode == p2p.CompactModeMixed {
+		out = be.AppendUint32(out, uint32(n))
+		for i, b := range parts {
+			if !p2p.Individual(b[1]) {
+				out = append(be.AppendUint32(out, uint32(i)), b...)
+			}
+		}
+	}
+	for _, b := range parts {
+		if mode == p2p.CompactModeShort || p2p.Individual(b[1]) {
+			id := p2p.ShortID(b)
+			out = append(out, id[:]...)
+		}
+	}
+	return out, nil
+}
+func Decode(b []byte) (*Candidate, error) {
+	if len(b) < p2p.CompactBlockPrefixSize || len(b) > p2p.MaxGossipPayloadSize {
+		return nil, invalid
+	}
+	c := &Candidate{Short: b[0] == p2p.CompactModeShort}
+	if !c.Short && b[0] != p2p.CompactModeMixed {
+		return nil, invalid
+	}
+	copy(c.Block.Hash[:], b[1:65])
+	h := &c.Block.Header
+	if h.UnmarshalBinary(b[65:65+block.HeaderSize]) != nil || h.Height == 0 || h.TransactionCount < 2 || h.TransactionCount > block.MaxTransactionsPerBlock || h.Height >= pos.StakeActivationHeight && h.TransactionCount < 3 || c.Block.CheckHash() != nil {
+		return nil, invalid
+	}
+	copy(c.Block.Signature[:], b[65+block.HeaderSize:p2p.CompactBlockPrefixSize])
+	b = b[p2p.CompactBlockPrefixSize:]
+	c.Parts = make([][]byte, h.TransactionCount)
+	if !c.Short {
+		if len(b) < 4 {
+			return nil, invalid
+		}
+		n := be.Uint32(b)
+		b = b[4:]
+		if n < 2 || n > h.TransactionCount || h.Height >= pos.StakeActivationHeight && n < 3 {
+			return nil, invalid
+		}
+		var prev uint32
+		for i := range n {
+			if len(b) < 4 {
+				return nil, invalid
+			}
+			j := be.Uint32(b)
+			b = b[4:]
+			if j >= h.TransactionCount || i > 0 && j <= prev || i < 2 && j != i {
+				return nil, invalid
+			}
+			tx, k, e := transaction.DecodePrefix(b)
+			if e != nil {
+				return nil, e
+			}
+			t := tx.TypeCode()
+			if i == 0 && t != transaction.TypeBlockSubsidy || i == 1 && t != transaction.TypeFeePayment || i >= 2 && t != transaction.TypeStakeDeposit {
+				return nil, invalid
+			}
+			c.Parts[j] = b[:k:k]
+			prev = j
+			b = b[k:]
+		}
+	}
+	for i, p := range c.Parts {
+		if p == nil {
+			if len(b) < 8 {
+				return nil, invalid
+			}
+			c.Missing = append(c.Missing, Entry{uint32(i), p2p.Short(b[:8])})
+			b = b[8:]
+		}
+	}
+	if len(b) != 0 {
+		return nil, invalid
+	}
+	return c, nil
+}
+func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
+	size := block.FixedSize
+	for _, p := range c.Parts {
+		if len(p) < 2 || len(p) > block.MaxBlockSize-size {
+			return nil, invalid
+		}
+		size += len(p)
+	}
+	mixed, _ := mixedSize(c.Parts)
+	if c.Short != (mixed > p2p.MaxGossipPayloadSize) {
+		return nil, invalid
+	}
+	for _, e := range c.Missing {
+		p := c.Parts[e.Index]
+		if !c.Short && !p2p.Individual(p[1]) || p2p.ShortID(p) != e.ID {
+			return nil, invalid
+		}
+	}
+	raw := make([]byte, 0, size)
+	raw = append(raw, c.Block.Hash[:]...)
+	h, err := c.Block.Header.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	raw = append(raw, h...)
+	for _, p := range c.Parts {
+		raw = append(raw, p...)
+	}
+	raw = append(raw, c.Block.Signature[:]...)
+	var b block.Block
+	if err := b.UnmarshalBinary(raw); err != nil {
+		return nil, err
+	}
+	if err := b.Verify(chain); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+func Request(hash p2p.Hash, list []Entry) []byte {
+	b := be.AppendUint32(hash[:], uint32(len(list)))
+	for _, e := range list {
+		b = append(be.AppendUint32(b, e.Index), e.ID[:]...)
+	}
+	return b
+}
+func Respond(b []byte, parts [][]byte) ([]byte, error) {
+	if len(b) < 68 {
+		return nil, invalid
+	}
+	n := be.Uint32(b[64:])
+	if n > p2p.MaxRequestedTransactions {
+		return nil, p2p.ErrLimit
+	}
+	if n == 0 || int(n) > len(parts) || len(b) != 68+12*int(n) {
+		return nil, invalid
+	}
+	out := append([]byte(nil), b[:68]...)
+	b = b[68:]
+	var prev, count uint32
+	for i := range n {
+		j := be.Uint32(b)
+		if int64(j) >= int64(len(parts)) || i > 0 && j <= prev || p2p.ShortID(parts[j]) != p2p.Short(b[4:12]) {
+			return nil, invalid
+		}
+		if len(out)+4+len(parts[j]) <= p2p.MaxBlockTxsPayloadSize {
+			out = append(be.AppendUint32(out, j), parts[j]...)
+			count++
+		}
+		prev = j
+		b = b[12:]
+	}
+	be.PutUint32(out[64:], count)
+	return out, nil
+}
+func ParseResponse(b []byte, hash p2p.Hash, list []Entry) (map[uint32][]byte, error) {
+	if len(b) < 68 || len(b) > p2p.MaxBlockTxsPayloadSize || p2p.Hash(b[:64]) != hash {
+		return nil, invalid
+	}
+	n := be.Uint32(b[64:])
+	b = b[68:]
+	if n == 0 || n > uint32(len(list)) || n > p2p.MaxRequestedTransactions {
+		return nil, invalid
+	}
+	out := make(map[uint32][]byte, n)
+	for range n {
+		if len(b) < 4 {
+			return nil, invalid
+		}
+		j := be.Uint32(b)
+		b = b[4:]
+		for len(list) > 0 && list[0].Index < j {
+			list = list[1:]
+		}
+		if len(list) == 0 || list[0].Index != j {
+			return nil, invalid
+		}
+		_, k, e := transaction.DecodePrefix(b)
+		if e != nil || p2p.ShortID(b[:k]) != list[0].ID {
+			return nil, invalid
+		}
+		out[j] = b[:k:k]
+		b = b[k:]
+		list = list[1:]
+	}
+	if len(b) != 0 {
+		return nil, invalid
+	}
+	return out, nil
+}

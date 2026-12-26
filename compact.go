@@ -5,7 +5,6 @@ import (
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/p2p"
-	"galben.org/node/internal/poas/pos"
 	"galben.org/node/internal/transaction"
 )
 
@@ -91,6 +90,10 @@ func Encode(raw []byte) ([]byte, error) {
 	return out, nil
 }
 func Decode(b []byte) (*Candidate, error) {
+	return DecodeWithRules(b, block.DefaultRules())
+}
+
+func DecodeWithRules(b []byte, rules block.Rules) (*Candidate, error) {
 	if len(b) < p2p.CompactBlockPrefixSize || len(b) > p2p.MaxGossipPayloadSize {
 		return nil, invalid
 	}
@@ -100,7 +103,7 @@ func Decode(b []byte) (*Candidate, error) {
 	}
 	copy(c.Block.Hash[:], b[1:65])
 	h := &c.Block.Header
-	if h.UnmarshalBinary(b[65:65+block.HeaderSize]) != nil || h.Height == 0 || h.TransactionCount < 2 || h.TransactionCount > block.MaxTransactionsPerBlock || h.Height >= pos.StakeActivationHeight && h.TransactionCount < 3 || c.Block.CheckHash() != nil {
+	if h.UnmarshalBinary(b[65:65+block.HeaderSize]) != nil || h.Height == 0 || !h.ValidCount(rules) || c.Block.CheckHash() != nil {
 		return nil, invalid
 	}
 	copy(c.Block.Signature[:], b[65+block.HeaderSize:p2p.CompactBlockPrefixSize])
@@ -112,7 +115,7 @@ func Decode(b []byte) (*Candidate, error) {
 		}
 		n := be.Uint32(b)
 		b = b[4:]
-		if n < 2 || n > h.TransactionCount || h.Height >= pos.StakeActivationHeight && n < 3 {
+		if n < 2 || n > h.TransactionCount || h.Height >= rules.StakeActivationHeight && n < 3 {
 			return nil, invalid
 		}
 		var prev uint32
@@ -153,9 +156,13 @@ func Decode(b []byte) (*Candidate, error) {
 	return c, nil
 }
 func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
+	return c.AssembleWithRules(chain, block.DefaultRules())
+}
+
+func (c *Candidate) AssembleWithRules(chain [32]byte, rules block.Rules) ([]byte, error) {
 	size := block.FixedSize
 	for _, p := range c.Parts {
-		if len(p) < 2 || len(p) > block.MaxBlockSize-size {
+		if len(p) < 2 || len(p) > rules.MaxBlockSize-size {
 			return nil, invalid
 		}
 		size += len(p)
@@ -182,10 +189,10 @@ func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
 	}
 	raw = append(raw, c.Block.Signature[:]...)
 	var b block.Block
-	if err := b.UnmarshalBinary(raw); err != nil {
+	if err := b.UnmarshalWithRules(raw, rules); err != nil {
 		return nil, err
 	}
-	if err := b.Verify(chain); err != nil {
+	if err := b.VerifyWithRules(chain, rules); err != nil {
 		return nil, err
 	}
 	return raw, nil

@@ -10,18 +10,41 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 - Requests and responses for missing transaction data
 - Full block reconstruction
 
+## Encoding modes
+
+| Mode | Content |
+| --- | --- |
+| Mixed (`0x01`) | Both reward payments and every stake deposit in full, plus an 8-byte short ID for each remaining transaction |
+| Short (`0x02`) | Only short IDs, one per transaction |
+
+`Encode` uses the mixed mode unless its size exceeds 524,288 bytes (512 KiB). A receiver rejects a block that uses the wrong mode for its size. Genesis has no compact form.
+
+## Reconstruction
+
+1. `Decode` checks the announcement and returns a `Candidate`. Its `Missing` list contains the index and short ID of every abbreviated transaction.
+2. Fill `Candidate.Parts` with local transactions. For the rest, send up to 256 entries per page with `Request`. The remote peer answers with `Respond`.
+3. `ParseResponse` checks each returned index and short ID. A response can be partial, with a maximum of 4 MiB, so request the remaining entries again.
+4. `Candidate.Assemble` rebuilds the original bytes and checks the hash, producer signature and Merkle root.
+
+Short IDs can collide. If assembly fails, request the affected transactions or the complete block. A failure does not prove that the original block is invalid. After assembly, validate the block with `galben-validation`.
+
+`Split` divides a serialized block into its transactions without copying them. The returned slices refer to the input. Functions ending in `WithRules` accept experimental testnet rules.
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
-- The related Galben modules in sibling directories, using the shared Go workspace.
+- The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
 
 ## Testing
 
-Run from this repository directory:
+Run both build profiles from this repository directory:
 
 ```sh
 go test ./...
+go test -tags=testnet ./...
 ```
+
+Add `-short` to skip the test with 20,000 transactions.
 
 ## License
 

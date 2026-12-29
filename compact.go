@@ -2,6 +2,8 @@
 package compact
 
 import (
+	"errors"
+
 	"galben.org/node/internal/block"
 	"galben.org/node/internal/identity"
 	"galben.org/node/internal/p2p"
@@ -22,7 +24,12 @@ type Candidate struct {
 var be = p2p.BE
 var invalid = p2p.ErrInvalid
 
-// Split references a locally validated frame without copying its body.
+// ErrMismatch reports a well-formed request whose short ID differs from the
+// block entry at that index. The requester may have received altered short IDs.
+var ErrMismatch = errors.New("short transaction ID mismatch")
+
+// Split references a locally validated frame without copying its body. It only
+// checks the framing. Never use it to validate transactions from a peer.
 func Split(raw []byte) ([][]byte, error) {
 	if len(raw) < block.FixedSize || len(raw) > block.MaxBlockSize {
 		return nil, invalid
@@ -34,7 +41,7 @@ func Split(raw []byte) ([][]byte, error) {
 	parts := make([][]byte, h.TransactionCount)
 	b := raw[64+block.HeaderSize : len(raw)-identity.SignatureSize]
 	for i := range parts {
-		_, n, e := transaction.DecodePrefix(b)
+		n, e := transaction.PrefixLen(b)
 		if e != nil {
 			return nil, e
 		}
@@ -220,8 +227,11 @@ func Respond(b []byte, parts [][]byte) ([]byte, error) {
 	var prev, count uint32
 	for i := range n {
 		j := be.Uint32(b)
-		if int64(j) >= int64(len(parts)) || i > 0 && j <= prev || p2p.ShortID(parts[j]) != p2p.Short(b[4:12]) {
+		if int64(j) >= int64(len(parts)) || i > 0 && j <= prev {
 			return nil, invalid
+		}
+		if p2p.ShortID(parts[j]) != p2p.Short(b[4:12]) {
+			return nil, ErrMismatch
 		}
 		if len(out)+4+len(parts[j]) <= p2p.MaxBlockTxsPayloadSize {
 			out = append(be.AppendUint32(out, j), parts[j]...)

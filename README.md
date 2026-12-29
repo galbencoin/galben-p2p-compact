@@ -19,6 +19,17 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 `Encode` uses the mixed mode unless its size exceeds 524,288 bytes (512 KiB). A receiver rejects a block that uses the wrong mode for its size. Genesis has no compact form.
 
+## Trust
+
+The producer signature covers the block hash. It does not cover the mode, the short IDs or the embedded transactions, and any relay can alter them. Treat a `Candidate` as untrusted until `Assemble` succeeds.
+
+| Function | Input |
+| --- | --- |
+| `Split`, `Encode` | Blocks that are already validated. They only check the framing. |
+| `Decode`, `Respond`, `ParseResponse` | Untrusted messages |
+
+`Respond` returns `ErrMismatch` when the request is well formed but a short ID does not match the block. The requester may have received an altered announcement, so do not penalize it.
+
 ## Reconstruction
 
 1. `Decode` checks the announcement and returns a `Candidate`. Its `Missing` list contains the index and short ID of every abbreviated transaction.
@@ -45,6 +56,12 @@ go test -tags=testnet ./...
 ```
 
 Add `-short` to skip the test with 20,000 transactions.
+
+To fuzz the message parsers, limit minimization. Otherwise Go spends most of the time reducing large inputs:
+
+```sh
+go test -run '^$' -fuzz FuzzCompact -fuzztime 5m -fuzzminimizetime 20x .
+```
 
 ## License
 

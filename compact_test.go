@@ -1,3 +1,5 @@
+// Encoding, reconstruction and rejection of altered compact blocks.
+
 package compact
 
 import (

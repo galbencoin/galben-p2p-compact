@@ -41,10 +41,60 @@ Short IDs can collide. If assembly fails, request the affected transactions or t
 
 `Split` divides a serialized block into its transactions without copying them. The returned slices refer to the input. Functions ending in `WithRules` accept experimental testnet rules.
 
+## Flow
+
+```text
+relay:     block -> Encode -> gossip or GetCompactBlock response
+receiver:  Decode -> Candidate -> parts from the mempool
+             -> Request -> peer: Split and Respond -> ParseResponse -> remaining parts
+             -> Assemble -> original block bytes
+```
+
+## Ports and adapters
+
+The module has no interfaces. `Candidate.Parts` is where the caller supplies the transactions, whatever their origin.
+
+| Source of the parts | Supplied by |
+| --- | --- |
+| Local mempool | `galben-ledger`, with `MatchBatch` |
+| Other peers | `galben-p2p-service`, with `GetBlockTxs` requests over `galben-p2p-transport` |
+
+`galben-p2p-service` is the only consumer. It limits the memory and the number of simultaneous reconstructions, and downloads the complete block when the reconstruction fails.
+
+## Example
+
+```go
+package compact_test
+
+import "galben.org/node/internal/p2p/compact"
+
+// rebuild completes an announcement with transactions known by short ID.
+func rebuild(announcement []byte, chain [32]byte, known map[[8]byte][]byte) ([]byte, error) {
+	c, err := compact.Decode(announcement)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range c.Missing {
+		c.Parts[entry.Index] = known[entry.ID]
+	}
+	// Assemble fails if any part is still missing or does not match.
+	return c.Assemble(chain)
+}
+```
+
 ## Requirements
 
 - Go 1.27.4 or later, as specified in `go.mod`.
 - The Galben module versions pinned in `go.mod`, from the module cache or a configured proxy. To work on several modules together, add their sibling checkouts to a local Go workspace.
+
+## Build
+
+This is a library, so `go build` only checks that it compiles. Build it once for each profile:
+
+```sh
+go build ./...
+go build -tags=testnet ./...
+```
 
 ## Testing
 

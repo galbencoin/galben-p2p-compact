@@ -14,6 +14,16 @@ import (
 	"testing"
 )
 
+// Decode decodes an announcement with the compiled rules.
+func Decode(b []byte) (*Candidate, error) {
+	return DecodeWithRules(b, block.DefaultRules())
+}
+
+// Assemble rebuilds the block with the compiled rules.
+func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
+	return c.AssembleWithRules(chain, block.DefaultRules())
+}
+
 func TestShortAndPages(t *testing.T) {
 	h := block.Header{Version: 1, Height: 20, TransactionCount: 20000}
 	id, _ := h.Hash()

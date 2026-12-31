@@ -111,11 +111,6 @@ func Encode(raw []byte) ([]byte, error) {
 	return out, nil
 }
 
-// Decode decodes an announcement with the compiled rules.
-func Decode(b []byte) (*Candidate, error) {
-	return DecodeWithRules(b, block.DefaultRules())
-}
-
 // DecodeWithRules checks the structure of an untrusted announcement.
 func DecodeWithRules(b []byte, rules block.Rules) (*Candidate, error) {
 	if len(b) < p2p.CompactBlockPrefixSize || len(b) > p2p.MaxGossipPayloadSize {
@@ -182,11 +177,6 @@ func DecodeWithRules(b []byte, rules block.Rules) (*Candidate, error) {
 		return nil, invalid
 	}
 	return c, nil
-}
-
-// Assemble rebuilds the block with the compiled rules.
-func (c *Candidate) Assemble(chain [32]byte) ([]byte, error) {
-	return c.AssembleWithRules(chain, block.DefaultRules())
 }
 
 // AssembleWithRules joins the parts and verifies the complete block. All

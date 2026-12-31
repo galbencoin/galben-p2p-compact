@@ -21,33 +21,33 @@ This repository is an internal Go module of the Galben node (`galben.org/node/in
 
 ## Trust
 
-The producer signature covers the block hash. It does not cover the mode, the short IDs or the embedded transactions, and any relay can alter them. Treat a `Candidate` as untrusted until `Assemble` succeeds.
+The producer signature covers the block hash. It does not cover the mode, the short IDs or the embedded transactions, and any relay can alter them. Treat a `Candidate` as untrusted until `AssembleWithRules` succeeds.
 
 | Function | Input |
 | --- | --- |
 | `Split`, `Encode` | Blocks that are already validated. They only check the framing. |
-| `Decode`, `Respond`, `ParseResponse` | Untrusted messages |
+| `DecodeWithRules`, `Respond`, `ParseResponse` | Untrusted messages |
 
 `Respond` returns `ErrMismatch` when the request is well formed but a short ID does not match the block. The requester may have received an altered announcement, so do not penalize it.
 
 ## Reconstruction
 
-1. `Decode` checks the announcement and returns a `Candidate`. Its `Missing` list contains the index and short ID of every abbreviated transaction.
+1. `DecodeWithRules` checks the announcement and returns a `Candidate`. Its `Missing` list contains the index and short ID of every abbreviated transaction.
 2. Fill `Candidate.Parts` with local transactions. For the rest, send up to 256 entries per page with `Request`. The remote peer answers with `Respond`.
 3. `ParseResponse` checks each returned index and short ID. A response can be partial, with a maximum of 4 MiB, so request the remaining entries again.
-4. `Candidate.Assemble` rebuilds the original bytes and checks the hash, producer signature and Merkle root.
+4. `Candidate.AssembleWithRules` rebuilds the original bytes and checks the hash, producer signature and Merkle root.
 
 Short IDs can collide. If assembly fails, request the affected transactions or the complete block. A failure does not prove that the original block is invalid. After assembly, validate the block with `galben-validation`.
 
-`Split` divides a serialized block into its transactions without copying them. The returned slices refer to the input. Functions ending in `WithRules` accept experimental testnet rules.
+`Split` divides a serialized block into its transactions without copying them. The returned slices refer to the input. Functions ending in `WithRules` receive the rules of the network, which can be the experimental ones of a testnet.
 
 ## Flow
 
 ```text
 relay:     block -> Encode -> gossip or GetCompactBlock response
-receiver:  Decode -> Candidate -> parts from the mempool
+receiver:  DecodeWithRules -> Candidate -> parts from the mempool
              -> Request -> peer: Split and Respond -> ParseResponse -> remaining parts
-             -> Assemble -> original block bytes
+             -> AssembleWithRules -> original block bytes
 ```
 
 ## Ports and adapters
@@ -66,19 +66,22 @@ The module has no interfaces. `Candidate.Parts` is where the caller supplies the
 ```go
 package compact_test
 
-import "galben.org/node/internal/p2p/compact"
+import (
+	"galben.org/node/internal/block"
+	"galben.org/node/internal/p2p/compact"
+)
 
 // rebuild completes an announcement with transactions known by short ID.
-func rebuild(announcement []byte, chain [32]byte, known map[[8]byte][]byte) ([]byte, error) {
-	c, err := compact.Decode(announcement)
+func rebuild(announcement []byte, chain [32]byte, rules block.Rules, known map[[8]byte][]byte) ([]byte, error) {
+	c, err := compact.DecodeWithRules(announcement, rules)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range c.Missing {
 		c.Parts[entry.Index] = known[entry.ID]
 	}
-	// Assemble fails if any part is still missing or does not match.
-	return c.Assemble(chain)
+	// Assembly fails if any part is still missing or does not match.
+	return c.AssembleWithRules(chain, rules)
 }
 ```
 
